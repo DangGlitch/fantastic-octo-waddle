@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="sv"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AR-zombier</title>
+<style>
+body{margin:0;font:18px sans-serif;background:#111;color:#fff}
+button{font:bold 15px sans-serif;padding:10px 12px;margin:4px;border:0;border-radius:12px;background:#000a;color:#fff}
+#start{padding:24px}#ui{display:none;position:fixed;inset:0}
+#info{position:absolute;top:40px;left:12px;right:12px;text-align:center;text-shadow:0 0 4px #000}
+#aim{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);font-size:40px}
+#left{position:absolute;left:6px;bottom:20px;display:flex;flex-flow:column wrap;max-height:70vh}
+#fire{position:absolute;right:12px;bottom:30px;width:110px;height:110px;border-radius:55px;background:#b00c}
+#hurt{position:absolute;inset:0;pointer-events:none;box-shadow:inset 0 0 90px 30px #c00;opacity:0}
+#reload{position:absolute;right:20px;bottom:155px}
+</style></head><body>
+<div id="start"><h1>AR-zombier</h1>
+<button data-mode="zombie">Zombievågor</button><button data-mode="peace">Lugnt läge</button>
+<p id="msg">Spela på en öppen, säker plats. Se upp när du går.</p></div>
+<div id="ui"><div id="hurt"></div><div id="info"></div><div id="aim">+</div>
+<div id="left"><button id="quit">Avsluta</button><button id="tree">Träd</button><button id="win">Fönster</button><button id="wall">Vägg</button><button id="human">Människa</button><button id="dog">Hund</button><button id="auto">Auto-glas</button><button id="map">Visa hinder</button><button id="freeze">Frys zombier</button><button id="waves">Starta vågor</button></div>
+<button id="reload">Ladda</button><button id="fire">SKJUT</button></div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.149.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/loaders/GLTFLoader.js"></script>
+<script>
+const $=id=>document.getElementById(id), V=(x=0,y=0,z=0)=>new THREE.Vector3(x,y,z);
+const renderer=new THREE.WebGLRenderer({alpha:true,antialias:true});
+renderer.setPixelRatio(devicePixelRatio);renderer.setSize(innerWidth,innerHeight);renderer.xr.enabled=true;
+document.body.appendChild(renderer.domElement);
+const scene=new THREE.Scene(), camera=new THREE.PerspectiveCamera();
+const hemi=new THREE.HemisphereLight(0xffffff,0x444444,1.2),sun=new THREE.DirectionalLight(0xffffff,0);scene.add(hemi,sun);
+let probe=null;
+function matchLight(frame){const e=probe&&frame.getLightEstimate(probe);if(!e)return;
+  const c=e.sphericalHarmonicsCoefficients,i=e.primaryLightIntensity,m=Math.max(i.x,i.y,i.z,1);
+  hemi.intensity=Math.min(1.8,Math.max(.25,(c[0]+c[1]+c[2])/3*1.3));
+  sun.color.setRGB(i.x/m,i.y/m,i.z/m);sun.intensity=Math.min(1.2,m*.3);sun.position.copy(e.primaryLightDirection)}
+const world=new THREE.Group();scene.add(world);
+const mat=(c,o=1)=>new THREE.MeshLambertMaterial({color:c,transparent:o<1,opacity:o,side:THREE.DoubleSide});
+function mesh(geo,m,x=0,y=0,z=0,parent=world){const o=new THREE.Mesh(geo,m);o.position.set(x,y,z);parent.add(o);return o}
+const reticle=mesh(new THREE.RingGeometry(.07,.1,32).rotateX(-Math.PI/2),mat(0x00ff88),0,0,0,scene);
+reticle.matrixAutoUpdate=false;reticle.visible=false;
+
+let ammo=12,kills=0,loading=false,hurt=0,frozen=false,mode,session,hitSource,hit,floorY=null,wallStart,walls=[],targets=[],zombies=[],anims=[],wave=0,health=100,last=0,audio;
+let holdText=0;const say=t=>$('info').textContent=t;
+// hide zombie pixels that are behind real things
+const occ={on:{value:0},tex:{value:null},mat:{value:new THREE.Matrix4()},vp:{value:new THREE.Vector4(0,0,1,1)}};
+function occlude(m){m.onBeforeCompile=sh=>{Object.assign(sh.uniforms,{occOn:occ.on,occTex:occ.tex,occMat:occ.mat,occVp:occ.vp});
+  sh.fragmentShader='uniform float occOn;uniform sampler2D occTex;uniform mat4 occMat;uniform vec4 occVp;\n'+sh.fragmentShader.replace('void main() {',`void main() {
+  if(occOn>0.5){vec2 n=(gl_FragCoord.xy-occVp.xy)/occVp.zw;
+    vec2 uv=(occMat*vec4(n.x,1.0-n.y,0.0,1.0)).xy;float hidden=0.0;
+    for(int k=0;k<5;k++){vec2 o=k==0?vec2(0.0):k==1?vec2(0.006,0.0):k==2?vec2(-0.006,0.0):k==3?vec2(0.0,0.006):vec2(0.0,-0.006);
+      float real=texture2D(occTex,uv+o).r;if(real>0.0&&1.0/gl_FragCoord.w>real*1.05+0.1)hidden+=0.2;}
+    float dither=fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5453);
+    if(hidden>0.1+dither*0.8)discard;}`)};
+  m.customProgramCacheKey=()=>'occ';return m}
+function readDepth(frame,ref){occ.on.value=0;const pose=frame.getViewerPose(ref);if(!pose||!frame.getDepthInformation)return;
+  let d;const view=pose.views[0];try{d=frame.getDepthInformation(view)}catch(e){return}if(!d)return;
+  mapWalls(d,view);
+  const n=d.width*d.height,raw=session.depthDataFormat=='float32'?new Float32Array(d.data):new Uint16Array(d.data);
+  let t=occ.tex.value;
+  if(!t||t.image.width!=d.width||t.image.height!=d.height){if(t)t.dispose();
+    t=occ.tex.value=new THREE.DataTexture(new Float32Array(n),d.width,d.height,THREE.RedFormat,THREE.FloatType)}
+  for(let i=0;i<n;i++)t.image.data[i]=raw[i]*d.rawValueToMeters;
+  t.needsUpdate=true;occ.mat.value.fromArray(d.normDepthBufferFromNormView.matrix);
+  const v=session.renderState.baseLayer.getViewport(view);occ.vp.value.set(v.x,v.y,v.width,v.height);occ.on.value=1}
+// obstacle map built from depth: 15 cm floor cells that have something standing in them
+const CELL=.15,grid=new Map(),key=(x,z)=>Math.round(x/CELL)+','+Math.round(z/CELL),solid=(x,z)=>(grid.get(key(x,z))||0)>=4;
+let lowY=null,mapTime=0,showMap=false,dots=null;
+function mapWalls(d,view){const now=performance.now();if(lowY===null||now-mapTime<200||!d.getDepthInMeters)return;mapTime=now;
+  const P=view.projectionMatrix,M=new THREE.Matrix4().fromArray(view.transform.matrix),p=V(),high=new Set(),low=new Set(),ground=floorY??lowY;
+  for(let i=0;i<40;i++)for(let j=0;j<30;j++){const nx=(i+.5)/40,ny=(j+.5)/30,z=d.getDepthInMeters(nx,ny);
+    if(!(z>.3&&z<5))continue;
+    p.set((2*nx-1+P[8])*z/P[0],(1-2*ny+P[9])*z/P[5],-z).applyMatrix4(M);const h=p.y-ground;
+    if(h>.3&&h<1.8)high.add(key(p.x,p.z));else if(Math.abs(h)<.1)low.add(key(p.x,p.z))}
+  for(const k of high)grid.set(k,Math.min((grid.get(k)||0)+1,10));
+  for(const k of low)if(!high.has(k)&&grid.has(k))grid.set(k,grid.get(k)-1);
+  drawMap(ground)}
+function drawMap(ground){if(!dots){dots=new THREE.InstancedMesh(new THREE.BoxGeometry(.08,.08,.08),new THREE.MeshBasicMaterial({color:0xff8800}),2000);dots.frustumCulled=false;scene.add(dots)}
+  let n=0;const m=new THREE.Matrix4();
+  if(showMap)for(const [k,c] of grid){if(c<4||n>=2000)continue;const [x,z]=k.split(',').map(Number);dots.setMatrixAt(n++,m.makeTranslation(x*CELL,ground+.05,z*CELL))}
+  dots.count=n;dots.instanceMatrix.needsUpdate=true}
+// is there an obstacle on the way from a to b?
+function solidPath(a,b){const len=Math.hypot(b.x-a.x,b.z-a.z);
+  for(let t=.2;t<=len;t+=.1){const x=a.x+(b.x-a.x)*t/len,z=a.z+(b.z-a.z)*t/len;if(solid(x,z))return true}return false}
+// anchors: ARCore keeps these points fixed in the room
+let pins=[],pending=[];
+const pin=(obj,onMove)=>pending.push({obj,onMove});
+function updatePins(frame,ref,result){
+  const todo=pending;pending=[];
+  if(result&&result.createAnchor)for(const p of todo){const at=V().copy(hit.pos);
+    result.createAnchor().then(anchor=>pins.push({...p,anchor,last:at})).catch(()=>{})}
+  for(const p of pins){const pose=frame.trackedAnchors&&frame.trackedAnchors.has(p.anchor)&&frame.getPose(p.anchor.anchorSpace,ref);if(!pose)continue;
+    const now=V().copy(pose.transform.position),delta=now.clone().sub(p.last);p.last=now;
+    p.obj.position.add(delta);p.onMove&&p.onMove(delta)}}
+const floorPin=new THREE.Object3D();
+function sound(f,len,type){const o=audio.createOscillator(),g=audio.createGain(),t=audio.currentTime;
+o.type=type;o.frequency.setValueAtTime(f,t);o.frequency.exponentialRampToValueAtTime(f/3,t+len);
+g.gain.setValueAtTime(.25,t);g.gain.exponentialRampToValueAtTime(.001,t+len);o.connect(g).connect(audio.destination);o.start();o.stop(t+len)}
+
+async function start(m){
+  if(!navigator.xr||!(await navigator.xr.isSessionSupported('immersive-ar'))){$('msg').textContent='AR stöds inte här. Öppna sidan i Chrome via https och installera Google Play-tjänster för AR.';return}
+  try{session=await navigator.xr.requestSession('immersive-ar',{requiredFeatures:['hit-test','dom-overlay'],optionalFeatures:['anchors','depth-sensing','light-estimation','camera-access'],depthSensing:{usagePreference:['cpu-optimized'],dataFormatPreference:['luminance-alpha','float32']},domOverlay:{root:$('ui')}})}
+  catch(e){$('msg').textContent='Kunde inte starta AR: '+e.message;return}
+  mode=m;people=[];dogs=[];lastCars=[];want=false;busy=false;holdText=0;ammo=12;kills=0;loading=false;hurt=0;$('fire').textContent='SKJUT 12';grid.clear();lowY=null;showMap=false;if(dots)dots.count=0;pins=[];pending=[];occ.on.value=0;world.clear();walls=[];targets=[];zombies=[];anims=[];wave=0;health=100;floorY=null;wallStart=null;hit=null;
+  audio=audio||new AudioContext();
+  $('ui').style.display='block';$('start').style.display='none';frozen=false;$('freeze').textContent='Frys zombier';$('freeze').style.display=m=='zombie'?'':'none';
+  $('waves').textContent=m=='zombie'?'Starta vågor':'Ställ zombie';
+  say('Rör mobilen långsamt tills en grön ring syns på golvet.');
+  renderer.xr.setReferenceSpaceType('local');await renderer.xr.setSession(session);
+  probe=null;hemi.intensity=1.2;sun.intensity=0;
+  if(session.requestLightProbe)session.requestLightProbe().then(p=>probe=p).catch(()=>{});
+  const viewer=await session.requestReferenceSpace('viewer');
+  hitSource=await session.requestHitTestSource({space:viewer});
+  session.addEventListener('end',()=>{hitSource=null;renderer.setAnimationLoop(null);$('ui').style.display='none';$('start').style.display='block'});
+  renderer.setAnimationLoop(tick);
+}
+document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>start(b.dataset.mode));
+
+function view(){const c=renderer.xr.getCamera();return{pos:V().setFromMatrixPosition(c.matrixWorld),dir:V(0,0,-1).transformDirection(c.matrixWorld)}}
+const floorHit=()=>hit&&hit.up.y>.8?hit.pos.clone():null;
+
+$('wall').onclick=()=>{const p=floorHit();if(!p)return say('Sikta på golvet vid väggens nederkant.');
+  if(!wallStart){wallStart=p;return say('Sikta på väggens andra ände och tryck Vägg igen.')}
+  const d=p.clone().sub(wallStart);
+  const w=mesh(new THREE.BoxGeometry(Math.hypot(d.x,d.z),2.5,.05),mat(0x3388ff,.2),(p.x+wallStart.x)/2,p.y+1.25,(p.z+wallStart.z)/2);
+  w.rotation.y=Math.atan2(-d.z,d.x);w.userData.type='wall';targets.push(w);const seg={a:wallStart,b:p,mesh:w};walls.push(seg);pin(w,d=>{seg.a.add(d);seg.b.add(d)});wallStart=null;say('Vägg placerad.')};
+
+$('win').onclick=()=>{const v=view();const onWall=hit&&Math.abs(hit.up.y)<.3;
+  const p=onWall?hit.pos.clone():v.pos.clone().addScaledVector(v.dir,2);
+  const n=onWall?hit.up.clone():v.pos.clone().sub(p);n.y=0;n.normalize();
+  const w=mesh(new THREE.BoxGeometry(.9,.9,.02),mat(0xaaddff,.3),p.x+n.x*.06,p.y,p.z+n.z*.06);
+  w.rotation.y=Math.atan2(n.x,n.z);w.userData.type='window';targets.push(w);if(onWall)pin(w);say('Fönster placerat. Skjut det!')};
+
+$('tree').onclick=()=>{const p=floorHit();if(!p)return say('Sikta på marken där trädet står.');
+  const t=new THREE.Group();t.position.copy(p);world.add(t);t.userData={type:'tree',hp:5};
+  mesh(new THREE.CylinderGeometry(.1,.14,2),mat(0x6b4423),0,1,0,t);
+  mesh(new THREE.SphereGeometry(.6),mat(0x227733,.85),0,2.3,0,t);targets.push(t);pin(t)};
+
+function zombie(x,z){const g=new THREE.Group();g.position.set(x,floorY,z);world.add(g);
+  const om=(c,o)=>occlude(mat(c,o)),skin=om(0x6f8a4f),cloth=om(new THREE.Color().setHSL(Math.random(),.25,.18)),legs=om(0x2a2420),blood=om(0x550000);
+  mesh(new THREE.CircleGeometry(.3,24).rotateX(-Math.PI/2),om(0x000000,.4),0,.01,0,g);
+  const cap=(r,l,m,px,py,pz,p=g)=>mesh(new THREE.CapsuleGeometry(r,l,4,10),m,px,py,pz,p);
+  cap(.2,.35,cloth,0,1.15,0);cap(.13,.08,skin,0,1.62,.04).rotation.z=.2;cap(.06,.12,blood,.03,1.15,.17);cap(.05,.03,blood,0,1.55,.16).rotation.z=1.57;
+  for(const s of[-1,1])mesh(new THREE.SphereGeometry(.025),occlude(new THREE.MeshBasicMaterial({color:0xff2200})),s*.05,1.66,.16,g);
+  const limbs=[];
+  for(const [px,py,r,l,m] of[[-.11,.85,.09,.67,legs],[.11,.85,.09,.67,legs],[-.29,1.38,.06,.52,skin],[.29,1.38,.06,.52,skin]]){
+    const j=new THREE.Group();j.position.set(px,py,0);g.add(j);cap(r,l,m,0,-(l/2+r),0,j);limbs.push(j)}
+  g.userData={type:'zombie',hp:3,limbs,t:Math.random()*6,speed:.35+Math.random()*.3};
+  zombies.push(g);targets.push(g)}
+
+// does the path a->b cross a marked wall (seen from above)?
+function blocked(a,b){const side=(p,q,r)=>Math.sign((q.x-p.x)*(r.z-p.z)-(q.z-p.z)*(r.x-p.x));
+  return walls.find(w=>side(a,b,w.a)!=side(a,b,w.b)&&side(w.a,w.b,a)!=side(w.a,w.b,b))}
+
+function nextWave(){wave++;const me=view().pos;let made=0;
+  for(let i=0;i<60&&made<2+wave;i++){const a=Math.random()*6.28,r=3+Math.random()*3,x=me.x+Math.sin(a)*r,z=me.z+Math.cos(a)*r;
+    if(!blocked(me,V(x,0,z))&&!solidPath(me,V(x,0,z))){zombie(x,z);made++}}}
+$('freeze').onclick=()=>{frozen=!frozen;$('freeze').textContent=frozen?'Släpp zombier':'Frys zombier'};
+$('waves').onclick=()=>{const p=floorHit();if(!p)return say('Sikta på golvet först.');
+  if(mode=='peace'){floorY=p.y;zombie(p.x,p.z);const z=zombies[zombies.length-1],me=view().pos;z.rotation.y=Math.atan2(me.x-p.x,me.z-p.z);
+    z.userData.limbs[2].rotation.x=z.userData.limbs[3].rotation.x=-1.4;pin(z);return say('Gå fram till den och runt den!')}if(wave&&health>0)return;
+  zombies.forEach(z=>world.remove(z));targets=targets.filter(t=>t.userData.type!='zombie');zombies=[];
+  floorY=p.y;floorPin.position.copy(p);pins=pins.filter(q=>q.obj!==floorPin);pin(floorPin);wave=0;health=100;walls.forEach(w=>w.mesh.material.opacity=0);nextWave()};
+$('map').onclick=()=>{showMap=!showMap};
+// ---- automatic glass: AI looks at one camera picture ----
+let want=false,busy=false,ai=null,binding=null,fb=null;
+const say2=(t)=>{say(t);holdText=performance.now()+4000};
+$('auto').onclick=()=>{if(busy)return;busy=true;want=true;say2('Håll stilla…')};
+function capture(frame,ref){want=false;
+  try{const pose=frame.getViewerPose(ref),view=pose.views[0],cam=view.camera;
+    if(!cam){busy=false;return say2('Kameraåtkomst saknas. Starta om spelet och tillåt kameran.')}
+    const gl=renderer.getContext();if(!binding||binding.s!==session){binding={s:session,b:new XRWebGLBinding(session,gl)};fb=fb||gl.createFramebuffer()}
+    const W=cam.width,H=cam.height,px=new Uint8Array(W*H*4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,fb);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,binding.b.getCameraImage(cam),0);
+    gl.readPixels(0,0,W,H,gl.RGBA,gl.UNSIGNED_BYTE,px);renderer.resetState();
+    const full=document.createElement('canvas');full.width=W;full.height=H;full.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(px.buffer),W,H),0,0);
+    const k=512/Math.max(W,H),img=document.createElement('canvas');img.width=Math.round(W*k);img.height=Math.round(H*k);
+    const c=img.getContext('2d');c.translate(0,img.height);c.scale(1,-1);c.drawImage(full,0,0,img.width,img.height);
+    const depth=new Float32Array(4096),d=frame.getDepthInformation&&frame.getDepthInformation(view);
+    if(d&&d.getDepthInMeters)for(let j=0;j<64;j++)for(let i=0;i<64;i++)depth[j*64+i]=d.getDepthInMeters((i+.5)/64,(j+.5)/64);
+    detect(img,{depth,P:Array.from(view.projectionMatrix),M:new THREE.Matrix4().fromArray(view.transform.matrix)});
+  }catch(e){renderer.resetState();busy=false;say2('Kunde inte läsa kameran: '+e.message)}}
+async function detect(img,shot){const from=session;
+  try{const lib=await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1');
+    if(!ai){say2('Laddar ner AI-modellen (första gången tar det en stund)…');ai=await lib.pipeline('image-segmentation','Xenova/segformer-b0-finetuned-ade-512-512')}
+    say2('Letar efter glas…');const found=await ai(lib.RawImage.fromCanvas(img));if(from!==session||!hitSource)return;
+    let n=0;for(const f of found){const name=f.label.trim();
+      if(!['windowpane','window','car','table','coffee table'].includes(name))continue;
+      for(const blob of blobs(f.mask))n+=place(name,blob,shot)}
+    say2(n?n+' glasrutor placerade. Skjut dem!':'Hittade inget glas. Gå närmare och prova igen.');
+  }catch(e){say2('AI-fel: '+e.message)}finally{busy=false}}
+// split a mask into separate connected areas on a 64x64 grid
+function blobs(mask){const on=new Uint8Array(4096),out=[];
+  for(let j=0;j<64;j++)for(let i=0;i<64;i++)on[j*64+i]=mask.data[Math.floor((j+.5)/64*mask.height)*mask.width+Math.floor((i+.5)/64*mask.width)]>127;
+  for(let k=0;k<4096;k++){if(!on[k])continue;const stack=[k],cells=[];on[k]=0;
+    while(stack.length){const c=stack.pop(),i=c%64;cells.push(c);
+      for(const q of[c-64,c+64,i>0?c-1:-1,i<63?c+1:-1])if(q>=0&&q<4096&&on[q]){on[q]=0;stack.push(q)}}
+    if(cells.length>=20)out.push(cells)}
+  return out}
+function place(name,cells,{depth,P,M}){
+  const point=(c,z)=>{const nx=(c%64+.5)/64,ny=(Math.floor(c/64)+.5)/64;return V((2*nx-1+P[8])*z/P[0],(1-2*ny+P[9])*z/P[5],-z).applyMatrix4(M)};
+  const zs=cells.map(c=>depth[c]).filter(z=>z>.3&&z<8).sort((a,b)=>a-b);if(zs.length<5)return 0;
+  const z=zs[zs.length>>1],xs=cells.map(c=>c%64),ys=cells.map(c=>Math.floor(c/64));
+  const x0=Math.min(...xs),x1=Math.max(...xs)+1,y0=Math.min(...ys),y1=Math.max(...ys)+1;
+  let w=(x1-x0)/32*z/P[0],h=(y1-y0)/32*z/P[5],pos=point(Math.floor((y0+y1)/2)*64+Math.floor((x0+x1)/2),z),flat=name.includes('table'),yaw;
+  if(flat){const pts=cells.filter(c=>depth[c]>.3).map(c=>point(c,depth[c])),box=new THREE.Box3().setFromPoints(pts);
+    const hs=pts.map(p=>p.y).sort((a,b)=>a-b);pos=box.getCenter(V());pos.y=hs[hs.length>>1];
+    w=Math.min(box.max.x-box.min.x,1.6);h=Math.min(box.max.z-box.min.z,1.6)}
+  else{const me=V().setFromMatrixPosition(M),n=me.sub(pos);yaw=Math.atan2(n.x,n.z);
+    if(name=='car'){pos.y+=h*.22;h*=.4;w*=.7}}
+  w=Math.min(Math.max(w,.2),2);h=Math.min(Math.max(h,.2),2);
+  if(targets.some(t=>t.userData.type=='window'&&t.position.distanceTo(pos)<.4))return 0;
+  const o=mesh(new THREE.BoxGeometry(w,h,.02),mat(0xaaddff,.25),pos.x,pos.y,pos.z);
+  if(flat)o.rotation.x=-Math.PI/2;else o.rotation.y=yaw;
+  o.userData.type='window';targets.push(o);if(hit)pin(o);return 1}
+// ---- dogs ----
+let dogs=[],lastCars=[],carAI=null,carBusy=false,nextLook=0,small=null;
+function dog(p){const g=new THREE.Group();g.position.copy(p);world.add(g);
+  const om=c=>occlude(mat(c)),fur=om([0x8b5a2b,0x222222,0xd9b38c,0xeeeeee][Math.random()*4|0]),dark=om(0x111111),body=new THREE.Group();body.position.y=.34;g.add(body);
+  const cap=(r,l,m,x,y,z,p=body)=>mesh(new THREE.CapsuleGeometry(r,l,4,8),m,x,y,z,p);
+  cap(.12,.28,fur,0,0,0).rotation.x=1.57;cap(.095,.04,fur,0,.14,.29);cap(.045,.08,fur,0,.11,.39).rotation.x=1.57;mesh(new THREE.SphereGeometry(.025),dark,0,.12,.475,body);
+  for(const x of[-.075,.075])cap(.025,.08,dark,x,.24,.27).rotation.z=x*-4;
+  const tail=cap(.022,.18,fur,0,.12,-.3);tail.rotation.x=-.8;
+  const legs=[[-.08,.17],[.08,.17],[-.08,-.17],[.08,-.17]].map(([x,z])=>{const j=new THREE.Group();j.position.set(x,-.06,z);body.add(j);cap(.035,.2,fur,0,-.14,0,j);return j});
+  dogs.push({g,body,legs,tail,home:p.clone(),goal:p.clone(),wait:1,t:0,fly:null})}
+function bark(){for(const late of[0,220])setTimeout(()=>sound(520+Math.random()*80,.11,'square'),late)}
+function dogStep(d,dt){const g=d.g;d.t+=dt;
+  if(d.fly){const f=d.fly;f.time+=dt;
+    if(f.time<4){f.v.y-=9.8*dt;g.position.addScaledVector(f.v,dt);
+      if(g.position.y<d.home.y){g.position.y=d.home.y;f.v.y=Math.abs(f.v.y)*.35;f.v.x*=.6;f.v.z*=.6;f.spin*=.5;if(f.v.y<.5)f.v.y=0}
+      if(f.v.y!=0){d.body.rotation.x+=f.spin*dt;d.body.rotation.z+=f.spin*.7*dt;d.legs.forEach((l,i)=>l.rotation.set(Math.sin(f.time*17+i*2)*1.3,0,Math.cos(f.time*13+i)))}
+      else{d.body.rotation.set(0,0,1.57);d.body.position.y=.13}}
+    else{d.fly=null;d.body.rotation.set(0,0,0);d.body.position.y=.34;d.legs.forEach(l=>l.rotation.set(0,0,0));d.home.set(g.position.x,d.home.y,g.position.z);d.goal.copy(d.home);bark()}
+    return}
+  if(Math.random()<dt*.12)bark();
+  d.tail.rotation.z=Math.sin(d.t*12)*.5;
+  const to=d.goal.clone().sub(g.position);to.y=0;
+  if(to.length()<.1){d.wait-=dt;d.legs.forEach(l=>l.rotation.x=0);
+    if(d.wait<0){d.wait=1+Math.random()*3;const n=d.home.clone().add(V((Math.random()-.5)*4,0,(Math.random()-.5)*4));
+      if(!blocked(g.position,n)&&!solidPath(g.position,n))d.goal.copy(n)}return}
+  to.normalize();g.position.addScaledVector(to,.55*dt);g.rotation.y=Math.atan2(to.x,to.z);
+  d.legs.forEach((l,i)=>l.rotation.x=Math.sin(d.t*11)*(i==0||i==3?.6:-.6))}
+$('dog').onclick=()=>{const p=floorHit();if(!p)return say2('Sikta på marken och tryck Hund igen.');
+  if(floorY===null)floorY=p.y;dog(p);bark();say2('Hund! Stå på trottoaren, aldrig på vägen.');
+  if(!carAI){carAI=(async()=>{const load=src=>new Promise((ok,no)=>{const t=document.createElement('script');t.src=src;t.onload=ok;t.onerror=no;document.head.appendChild(t)});
+    await load('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js');
+    await load('https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js');
+    return cocoSsd.load()})();carAI.catch(()=>{carAI=null;say2('Kunde inte ladda bildigenkänningen för bilar.')})}};
+// ---- watch for moving real cars ----
+function watchCars(frame,ref){if(!dogs.length||!carAI||carBusy||performance.now()<nextLook)return;
+  try{const view=frame.getViewerPose(ref).views[0],cam=view.camera;if(!cam)return;
+    const gl=renderer.getContext();if(!binding||binding.s!==session){binding={s:session,b:new XRWebGLBinding(session,gl)};fb=fb||gl.createFramebuffer()}
+    const w=Math.round(cam.width*480/Math.max(cam.width,cam.height)),h=Math.round(cam.height*480/Math.max(cam.width,cam.height));
+    if(!small){small={f:gl.createFramebuffer(),r:gl.createRenderbuffer()}}
+    gl.bindRenderbuffer(gl.RENDERBUFFER,small.r);gl.renderbufferStorage(gl.RENDERBUFFER,gl.RGBA8,w,h);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,small.f);gl.framebufferRenderbuffer(gl.DRAW_FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.RENDERBUFFER,small.r);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER,fb);gl.framebufferTexture2D(gl.READ_FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,binding.b.getCameraImage(cam),0);
+    gl.blitFramebuffer(0,0,cam.width,cam.height,0,h,w,0,gl.COLOR_BUFFER_BIT,gl.LINEAR);
+    const px=new Uint8Array(w*h*4);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,small.f);gl.readPixels(0,0,w,h,gl.RGBA,gl.UNSIGNED_BYTE,px);renderer.resetState();
+    const img=document.createElement('canvas');img.width=w;img.height=h;img.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(px.buffer),w,h),0,0);
+    carBusy=true;findCars(img,Array.from(view.projectionMatrix),new THREE.Matrix4().fromArray(view.transform.matrix),performance.now());
+  }catch(e){renderer.resetState();nextLook=performance.now()+3000}}
+async function findCars(img,P,M,when){
+  try{const found=await(await carAI).detect(img),cars=[],eye=V().setFromMatrixPosition(M);
+    for(const f of found){if(!['car','truck','bus','motorcycle'].includes(f.class)||f.score<.5)continue;
+      // where the wheels meet the ground
+      const [x,y,bw,bh]=f.bbox,nx=(x+bw/2)/img.width,ny=(y+bh)/img.height;
+      const ray=V((2*nx-1+P[8])/P[0],(1-2*ny+P[9])/P[5],-1).transformDirection(M);if(ray.y>-.02)continue;
+      const k=(floorY-eye.y)/ray.y;if(k>0&&k<30)cars.push({p:eye.clone().addScaledVector(ray,k),when})}
+    for(const c of cars){const old=lastCars.find(o=>c.when-o.when<1500&&o.p.distanceTo(c.p)<8);if(!old)continue;
+      const move=c.p.clone().sub(old.p),speed=move.length()/((c.when-old.when)/1000);if(speed<1.5)continue;
+      const path=new THREE.Line3(old.p,c.p);
+      for(const d of dogs){if(d.fly)continue;const near=path.closestPointToPoint(d.g.position,true,V());
+        if(Math.hypot(near.x-d.g.position.x,near.z-d.g.position.z)<1.5){
+          const v=move.normalize().multiplyScalar(Math.min(speed,7));v.y=3.5;d.fly={v,spin:8,time:0};sound(900,.35,'sawtooth')}}}
+    lastCars=cars;
+  }catch(e){}finally{carBusy=false;nextLook=performance.now()+250}}
+// ---- life-sized people ----
+let people=[];
+const pick=a=>a[Math.random()*a.length|0];
+function person(p,facing){const g=new THREE.Group();g.position.copy(p);g.rotation.y=facing;world.add(g);
+  const tall=1.55+Math.random()*.35;g.scale.setScalar(tall/1.75);
+  const om=c=>occlude(mat(c)),skin=om(pick([0xf1c7a5,0xd9a06b,0xa86b42,0x6b4330])),shirt=om(pick([0x2255aa,0xaa3333,0x338855,0xeeeeee,0x333333,0xddaa22])),
+    pants=om(pick([0x223355,0x222222,0x776655])),hair=om(pick([0x1a1008,0x4a2c12,0xc9a14a,0x777777])),dark=om(0x111111);
+  const cap=(r,l,m,x,y,z,par=g)=>mesh(new THREE.CapsuleGeometry(r,l,4,10),m,x,y,z,par);
+  cap(.17,.3,shirt,0,1.17,0).scale.z=.7;cap(.14,.05,pants,0,.92,0).scale.z=.75;cap(.05,.06,skin,0,1.48,0);
+  mesh(new THREE.SphereGeometry(.115,20,16),skin,0,1.62,0,g);
+  mesh(new THREE.SphereGeometry(.125,20,10,0,Math.PI*2,0,1.5),hair,0,1.635,-.012,g).rotation.x=-.35;
+  for(const x of[-.04,.04])mesh(new THREE.SphereGeometry(.014),dark,x,1.64,.108,g);cap(.008,.035,om(0x883333),0,1.57,.108).rotation.z=1.57;
+  const limbs=[[-.095,.9,.075,.7,pants],[.095,.9,.075,.7,pants],[-.24,1.38,.048,.52,shirt],[.24,1.38,.048,.52,shirt]].map(([x,y,r,l,m],i)=>{
+    const j=new THREE.Group();j.position.set(x,y,0);g.add(j);cap(r,l,m,0,-(l/2+r),0,j);
+    if(i<2)cap(.06,.12,dark,0,-.85,.05,j).rotation.x=1.57;else mesh(new THREE.SphereGeometry(.045),skin,0,-(l+2*r),0,j);return j});
+  g.userData={type:'person'};targets.push(g);
+  const h={g,limbs,home:p.clone(),goal:p.clone(),wait:2,t:0,scared:0};g.userData.h=h;people.push(h);realistic(h);pin(g,d=>{h.home.add(d);h.goal.add(d)})}
+// swap the simple figure for a real animated 3D model (your own human.glb wins if it exists)
+function realistic(h){const loader=new THREE.GLTFLoader(),from=session;
+  const use=gltf=>{if(from!==session||!h.g.parent)return;const model=gltf.scene,own=h.g.children.slice();
+    own.forEach(o=>h.g.remove(o));
+    model.rotation.y=Math.PI;
+    model.traverse(o=>{if(o.isMesh){o.frustumCulled=false;[].concat(o.material).forEach(occlude)}});
+    h.g.add(model);
+    mesh(new THREE.CylinderGeometry(.25,.25,1.8),new THREE.MeshBasicMaterial({visible:false}),0,.9,0,h.g);
+    mesh(new THREE.CircleGeometry(.3,24).rotateX(-Math.PI/2),occlude(mat(0x000000,.35)),0,.01,0,h.g);
+    h.mixer=new THREE.AnimationMixer(model);
+    const clip=r=>gltf.animations.find(a=>r.test(a.name))||gltf.animations[0];
+    if(gltf.animations.length){h.idle=h.mixer.clipAction(clip(/idle/i));h.walk=h.mixer.clipAction(clip(/walk/i));h.now=h.idle;h.now.play()}};
+  loader.load('human.glb',use,undefined,()=>loader.load('https://cdn.jsdelivr.net/gh/mrdoob/three.js@r149/examples/models/gltf/Soldier.glb',use,undefined,
+    ()=>say2('Kunde inte ladda människomodellen, visar en enkel figur.')))}
+function animate(h,dt,moving){if(!h.mixer)return;const next=moving?h.walk:h.idle;
+  if(next&&next!==h.now){next.reset().fadeIn(.25).play();h.now.fadeOut(.25);h.now=next}
+  if(h.walk&&h.walk!==h.idle)h.walk.timeScale=.65;h.mixer.update(dt)}
+function personStep(h,dt){const g=h.g,l=h.limbs;
+  animate(h,dt,h.scared<=0&&Math.hypot(h.goal.x-g.position.x,h.goal.z-g.position.z)>=.15);
+  if(h.scared>0){h.scared-=dt;l[2].rotation.z=-2.7;l[3].rotation.z=2.7;l[0].rotation.x=l[1].rotation.x=l[2].rotation.x=l[3].rotation.x=0;return}
+  l[2].rotation.z=-.06;l[3].rotation.z=.06;
+  const to=h.goal.clone().sub(g.position);to.y=0;
+  if(to.length()<.15){h.wait-=dt;l.forEach(j=>j.rotation.x=0);
+    if(h.wait<0){h.wait=2+Math.random()*4;const n=h.home.clone().add(V((Math.random()-.5)*4,0,(Math.random()-.5)*4));
+      if(!blocked(g.position,n)&&!solidPath(g.position,n))h.goal.copy(n)}return}
+  to.normalize();g.position.addScaledVector(to,.7*dt);g.rotation.y=Math.atan2(to.x,to.z);
+  h.t+=dt*5;const s=Math.sin(h.t)*.45;l[0].rotation.x=s;l[1].rotation.x=-s;l[2].rotation.x=-s*.7;l[3].rotation.x=s*.7}
+$('human').onclick=()=>{const p=floorHit();if(!p)return say2('Sikta på golvet och tryck Människa igen.');
+  if(floorY===null)floorY=p.y;const me=view().pos;person(p,Math.atan2(me.x-p.x,me.z-p.z));say2('En människa i naturlig storlek!')};
+$('quit').onclick=()=>session.end();
+
+const ray=new THREE.Raycaster();
+function reload(){if(loading||ammo==12)return;loading=true;$('fire').textContent='Laddar…';sound(400,.2,'triangle');
+  setTimeout(()=>{ammo=12;loading=false;$('fire').textContent='SKJUT 12';sound(700,.15,'triangle')},1200)}
+$('reload').onclick=reload;
+function splash(at){for(let i=0;i<8;i++){const s=mesh(new THREE.SphereGeometry(.015+Math.random()*.02,6,4),mat(0x770000));
+  const v=V(Math.random()-.5,Math.random(),Math.random()-.5);
+  anims.push({t:0,len:.45,step:k=>s.position.set(at.x+v.x*.6*k,at.y+v.y*.5*k-.9*k*k,at.z+v.z*.6*k),done:()=>world.remove(s)})}}
+$('fire').onclick=()=>{if(loading)return;if(!ammo)return reload();
+  ammo--;$('fire').textContent='SKJUT '+ammo;if(!ammo)reload();
+  const v=view();sound(180,.15,'sawtooth');navigator.vibrate&&navigator.vibrate(30);
+  ray.set(v.pos,v.dir);world.updateMatrixWorld();
+  const h=ray.intersectObjects(targets,true)[0];if(!h)return;
+  let o=h.object;while(!o.userData.type)o=o.parent;const u=o.userData,drop=()=>targets.splice(targets.indexOf(o),1);
+  if(u.type=='person'){u.h.scared=3;say2('Det är en civil! Människor kan inte skadas.')}
+  else if(u.type=='zombie'){splash(h.point);u.stun=.3;u.hp-=h.point.y-o.position.y>1.45?3:1;sound(90,.3,'square');
+    if(u.hp<=0){kills++;drop();zombies.splice(zombies.indexOf(o),1);
+      anims.push({t:0,len:.7,step:k=>o.rotation.x=-1.57*k,done:()=>setTimeout(()=>world.remove(o),2000)})}}
+  else if(u.type=='window'){drop();o.material=mat(0x000000,.55);sound(2500,.4,'square');
+    for(let i=0;i<20;i++){const s=mesh(new THREE.CircleGeometry(.04+Math.random()*.07,3),mat(0xcceeff,.7));
+      const a=o.localToWorld(V((Math.random()-.5)*o.geometry.parameters.width,(Math.random()-.5)*o.geometry.parameters.height,.05)),ground=floorY??a.y-1.2,b=V(a.x+Math.random()*.6-.3,ground,a.z+Math.random()*.6-.3);
+      anims.push({t:0,len:.6+Math.random()*.3,step:k=>{s.position.lerpVectors(a,b,k);s.position.y=a.y+(ground-a.y)*k*k;s.rotation.set(k*5,k*3,0)},done:()=>setTimeout(()=>world.remove(s),2500)})}}
+  else if(u.type=='tree'){u.hp--;say(u.hp?'Träffar kvar: '+u.hp:'Trädet faller!');
+    if(!u.hp){drop();const axis=V(v.dir.z,0,-v.dir.x).normalize();
+      anims.push({t:0,len:1.8,step:k=>o.quaternion.setFromAxisAngle(axis,1.55*k*k)})}}
+};
+
+function tick(time,frame){const dt=Math.min((time-last)/1000,.05);last=time;
+  if(frame&&hitSource){const ref=renderer.xr.getReferenceSpace(),r=frame.getHitTestResults(hitSource)[0],pose=r&&r.getPose(ref);
+    reticle.visible=!!pose;hit=null;
+    if(pose){reticle.matrix.fromArray(pose.transform.matrix);
+      const e=pose.transform.matrix;if(e[5]>.8)lowY=lowY===null?e[13]:Math.min(lowY,e[13]);
+      hit={pos:V().setFromMatrixPosition(reticle.matrix),up:V().setFromMatrixColumn(reticle.matrix,1)}}
+    updatePins(frame,ref,pose&&r);readDepth(frame,ref);matchLight(frame);if(want)capture(frame,ref);watchCars(frame,ref);dogs.forEach(g=>dogStep(g,dt));people.forEach(h=>personStep(h,dt));
+    if(floorY!==null&&wave){floorY=floorPin.position.y;zombies.forEach(z=>z.position.y=floorY)}}
+  anims=anims.filter(a=>{a.t+=dt;a.step(Math.min(a.t/a.len,1));if(a.t<a.len)return true;a.done&&a.done()});
+  if(wave&&health>0){const me=view().pos;
+    for(const z of zombies){const u=z.userData,d=V(me.x-z.position.x,0,me.z-z.position.z),dist=d.length();
+      z.visible=!blocked(me,z.position);
+      if(frozen)continue;
+      if(u.stun>0){u.stun-=dt;z.rotation.x=-.2;continue}
+      if(dist<.7){health-=10*dt;hurt=1;continue}
+      d.normalize();
+      // try straight ahead first, then turn more and more until a way is free
+      u.side=u.side||(Math.random()<.5?1:-1);let way=null;
+      for(const deg of [0,35,-35,70,-70,110,-110]){const c=d.clone().applyAxisAngle(V(0,1,0),deg*u.side*Math.PI/180),next=z.position.clone().addScaledVector(c,.45);
+        if(!blocked(z.position,next)&&!solidPath(z.position,next)){way=c;break}}
+      if(!way)continue;d.copy(way);
+      z.position.addScaledVector(d,u.speed*dt);z.rotation.set(.08,Math.atan2(d.x,d.z),0);
+      u.t+=dt*u.speed*7;const s=Math.sin(u.t);
+      u.limbs[0].rotation.x=s*.5;u.limbs[1].rotation.x=-s*.5;u.limbs[2].rotation.x=-1.4+s*.15;u.limbs[3].rotation.x=-1.4-s*.15;
+      if(Math.random()<dt*.08)sound(110,.8,'sawtooth')}
+    let near=null,best=1e9;for(const z of zombies){const d=Math.hypot(z.position.x-me.x,z.position.z-me.z);if(d<best){best=d;near=z}}
+    let arrow='';if(near){const f=view().dir,dx=near.position.x-me.x,dz=near.position.z-me.z,a=Math.atan2(f.x*dz-f.z*dx,f.x*dx+f.z*dz);
+      if(Math.abs(a)>.5)arrow=a>0?'  SVÄNG HÖGER ▶':'  ◀ SVÄNG VÄNSTER'}
+    if(performance.now()>holdText)say(health>0?`Våg ${wave}  Hälsa ${Math.ceil(health)}  Zombier ${zombies.length}  Dödade ${kills}${arrow}`:`GAME OVER på våg ${wave}. Tryck Starta vågor.`);
+    if(!zombies.length&&health>0)nextWave()}
+  hurt=Math.max(0,hurt-dt*2);$('hurt').style.opacity=hurt;
+  renderer.render(scene,camera)}
+</script></body></html>
